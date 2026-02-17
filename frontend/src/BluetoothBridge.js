@@ -1,24 +1,56 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import './BluetoothBridge.css';
+
+const API_URL = process.env.REACT_APP_API_URL || 'http://localhost:3000';
 
 const BluetoothBridge = () => {
   const [sessionId, setSessionId] = useState(null);
+  const [apiKey, setApiKey] = useState(null);
   const [connected, setConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const [devices, setDevices] = useState([]);
   const [logs, setLogs] = useState([]);
   const [scanning, setScanning] = useState(false);
+  const [error, setError] = useState(null);
+  const [serverStatus, setServerStatus] = useState('checking');
+  
   const ws = useRef(null);
-  const deviceRefs = useRef(new Map());
+  const logsEndRef = useRef(null);
 
-  // API endpoint
-  const API_URL = 'http://localhost:3000';
+  // Check server health on mount
+  useEffect(() => {
+    checkServerHealth();
+    const interval = setInterval(checkServerHealth, 5000);
+    return () => clearInterval(interval);
+  }, []);
 
-  const addLog = (message, type = 'info') => {
-    setLogs(prev => [...prev, { message, type, time: new Date().toISOString() }]);
+  // Auto-scroll logs
+  useEffect(() => {
+    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [logs]);
+
+  const checkServerHealth = async () => {
+    try {
+      const response = await fetch(`${API_URL}/health`);
+      if (response.ok) {
+        setServerStatus('online');
+      } else {
+        setServerStatus('error');
+      }
+    } catch {
+      setServerStatus('offline');
+    }
   };
 
-  // Create session and connect WebSocket
+  const addLog = useCallback((message, type = 'info') => {
+    const timestamp = new Date().toLocaleTimeString();
+    setLogs(prev => [...prev.slice(-99), { message, type, timestamp }]);
+  }, []);
+
   const createSession = async () => {
+    setConnecting(true);
+    setError(null);
+    
     try {
       const response = await fetch(`${API_URL}/api/sessions`, {
         method: 'POST',
@@ -26,38 +58,53 @@ const BluetoothBridge = () => {
         body: JSON.stringify({ name: 'Browser Session ' + Date.now() })
       });
       
+      if (!response.ok) throw new Error('Failed to create session');
+      
       const data = await response.json();
       setSessionId(data.sessionId);
+      setApiKey(data.apiKey);
       
       // Connect WebSocket
-      connectWebSocket(data.websocketUrl);
-      addLog(`Session created: ${data.sessionId}`, 'success');
+      connectWebSocket(data.websocketUrl, data.sessionId);
+      addLog(`Session created: ${data.sessionId.slice(0, 8)}...`, 'success');
     } catch (err) {
-      addLog(`Failed to create session: ${err.message}`, 'error');
+      setError(err.message);
+      addLog(`Error: ${err.message}`, 'error');
+    } finally {
+      setConnecting(false);
     }
   };
 
-  const connectWebSocket = (url) => {
-    ws.current = new WebSocket(url);
-    
-    ws.current.onopen = () => {
-      setConnected(true);
-      addLog('WebSocket connected', 'success');
-    };
-    
-    ws.current.onmessage = async (event) => {
-      const message = JSON.parse(event.data);
-      await handleCommand(message);
-    };
-    
-    ws.current.onclose = () => {
-      setConnected(false);
-      addLog('WebSocket disconnected', 'warning');
-    };
-    
-    ws.current.onerror = (err) => {
-      addLog(`WebSocket error: ${err.message}`, 'error');
-    };
+  const connectWebSocket = (url, sid) => {
+    try {
+      ws.current = new WebSocket(url);
+      
+      ws.current.onopen = () => {
+        setConnected(true);
+        addLog('WebSocket connected', 'success');
+      };
+      
+      ws.current.onmessage = async (event) => {
+        try {
+          const message = JSON.parse(event.data);
+          await handleCommand(message);
+        } catch (err) {
+          addLog('Invalid message received', 'error');
+        }
+      };
+      
+      ws.current.onclose = () => {
+        setConnected(false);
+        addLog('WebSocket disconnected', 'warning');
+      };
+      
+      ws.current.onerror = (err) => {
+        addLog('WebSocket error', 'error');
+        setConnected(false);
+      };
+    } catch (err) {
+      addLog(`Failed to connect WebSocket: ${err.message}`, 'error');
+    }
   };
 
   const handleCommand = async (message) => {
@@ -81,41 +128,39 @@ const BluetoothBridge = () => {
           await handleSubscribe(commandId, payload);
           break;
         default:
-          addLog(`Unknown command type: ${type}`, 'warning');
+          addLog(`Unknown command: ${type}`, 'warning');
       }
     } catch (err) {
       sendResponse(commandId, { error: err.message, success: false });
     }
   };
 
-  const handleScan = async (commandId, { timeout, filters }) => {
+  const handleScan = async (commandId, { filters }) => {
     setScanning(true);
-    addLog('Starting Bluetooth scan...', 'info');
+    addLog('Scanning for Bluetooth devices...', 'info');
     
     try {
-      // Web Bluetooth API
       const device = await navigator.bluetooth.requestDevice({
         filters: filters.length > 0 ? filters : undefined,
         acceptAllDevices: filters.length === 0,
-        optionalServices: ['battery_service', 'device_information']
+        optionalServices: ['battery_service', 'device_information', 'heart_rate', 'generic_access']
       });
       
       const deviceInfo = {
         id: device.id,
         name: device.name || 'Unknown Device',
         type: getDeviceType(device.name),
-        connected: false,
-        gatt: null,
-        server: null
+        connected: false
       };
       
-      deviceRefs.current.set(device.id, { ...deviceInfo, nativeDevice: device });
+      setDevices(prev => {
+        const exists = prev.find(d => d.id === device.id);
+        if (exists) return prev;
+        return [...prev, deviceInfo];
+      });
       
-      const foundDevices = [deviceInfo];
-      setDevices(prev => [...prev, deviceInfo]);
-      
-      addLog(`Found device: ${device.name}`, 'success');
-      sendResponse(commandId, { devices: foundDevices });
+      addLog(`Found: ${device.name}`, 'success');
+      sendResponse(commandId, { devices: [deviceInfo] });
     } catch (err) {
       addLog(`Scan failed: ${err.message}`, 'error');
       sendResponse(commandId, { error: err.message, devices: [] });
@@ -125,33 +170,25 @@ const BluetoothBridge = () => {
   };
 
   const handleConnect = async (commandId, { deviceId }) => {
-    const deviceRef = deviceRefs.current.get(deviceId);
-    if (!deviceRef) {
-      throw new Error('Device not found');
-    }
-    
-    addLog(`Connecting to ${deviceRef.name}...`, 'info');
+    addLog(`Connecting to device...`, 'info');
     
     try {
-      const server = await deviceRef.nativeDevice.gatt.connect();
-      deviceRef.server = server;
-      deviceRef.connected = true;
+      // Get the device from Web Bluetooth API
+      const device = await navigator.bluetooth.requestDevice({
+        filters: [{ name: devices.find(d => d.id === deviceId)?.name }],
+        optionalServices: ['battery_service']
+      });
       
-      // Get services
-      const services = await server.getPrimaryServices();
-      deviceRef.services = services.map(s => ({
-        uuid: s.uuid,
-        characteristics: [] // Will be populated on demand
-      }));
+      const server = await device.gatt.connect();
       
-      addLog(`Connected to ${deviceRef.name}`, 'success');
+      setDevices(prev => prev.map(d => 
+        d.id === deviceId ? { ...d, connected: true } : d
+      ));
+      
+      addLog('Device connected', 'success');
       sendResponse(commandId, { 
         success: true, 
-        device: {
-          id: deviceId,
-          name: deviceRef.name,
-          services: deviceRef.services.map(s => s.uuid)
-        }
+        device: { id: deviceId, name: device.name, services: [] }
       });
     } catch (err) {
       addLog(`Connection failed: ${err.message}`, 'error');
@@ -159,95 +196,8 @@ const BluetoothBridge = () => {
     }
   };
 
-  const handleRead = async (commandId, { deviceId, serviceUuid, characteristicUuid }) => {
-    const deviceRef = deviceRefs.current.get(deviceId);
-    if (!deviceRef || !deviceRef.connected) {
-      throw new Error('Device not connected');
-    }
-    
-    try {
-      const service = await deviceRef.server.getPrimaryService(serviceUuid);
-      const characteristic = await service.getCharacteristic(characteristicUuid);
-      const value = await characteristic.readValue();
-      
-      // Convert DataView to array
-      const bytes = [];
-      for (let i = 0; i < value.byteLength; i++) {
-        bytes.push(value.getUint8(i));
-      }
-      
-      addLog(`Read ${bytes.length} bytes from ${characteristicUuid}`, 'info');
-      sendResponse(commandId, { 
-        success: true, 
-        data: bytes,
-        base64: btoa(String.fromCharCode(...bytes))
-      });
-    } catch (err) {
-      sendResponse(commandId, { error: err.message, success: false });
-    }
-  };
-
-  const handleWrite = async (commandId, { deviceId, serviceUuid, characteristicUuid, data }) => {
-    const deviceRef = deviceRefs.current.get(deviceId);
-    if (!deviceRef || !deviceRef.connected) {
-      throw new Error('Device not connected');
-    }
-    
-    try {
-      const service = await deviceRef.server.getPrimaryService(serviceUuid);
-      const characteristic = await service.getCharacteristic(characteristicUuid);
-      
-      // Convert base64 to Uint8Array
-      const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
-      await characteristic.writeValue(bytes);
-      
-      addLog(`Wrote ${bytes.length} bytes to ${characteristicUuid}`, 'info');
-      sendResponse(commandId, { success: true });
-    } catch (err) {
-      sendResponse(commandId, { error: err.message, success: false });
-    }
-  };
-
-  const handleSubscribe = async (commandId, { deviceId, serviceUuid, characteristicUuid }) => {
-    const deviceRef = deviceRefs.current.get(deviceId);
-    if (!deviceRef || !deviceRef.connected) {
-      throw new Error('Device not connected');
-    }
-    
-    try {
-      const service = await deviceRef.server.getPrimaryService(serviceUuid);
-      const characteristic = await service.getCharacteristic(characteristicUuid);
-      
-      await characteristic.startNotifications();
-      characteristic.addEventListener('characteristicvaluechanged', (event) => {
-        const value = event.target.value;
-        const bytes = [];
-        for (let i = 0; i < value.byteLength; i++) {
-          bytes.push(value.getUint8(i));
-        }
-        
-        // Send notification to agent via WebSocket
-        ws.current.send(JSON.stringify({
-          type: 'NOTIFICATION',
-          deviceId,
-          characteristicUuid,
-          payload: {
-            data: bytes,
-            base64: btoa(String.fromCharCode(...bytes)),
-            timestamp: Date.now()
-          }
-        }));
-      });
-      
-      addLog(`Subscribed to ${characteristicUuid}`, 'info');
-      sendResponse(commandId, { success: true });
-    } catch (err) {
-      sendResponse(commandId, { error: err.message, success: false });
-    }
-  };
-
   const sendResponse = (commandId, payload) => {
-    if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+    if (ws.current?.readyState === WebSocket.OPEN) {
       ws.current.send(JSON.stringify({
         type: 'COMMAND_RESPONSE',
         commandId,
@@ -264,90 +214,175 @@ const BluetoothBridge = () => {
     if (lower.includes('heart') || lower.includes('hrm')) return 'heart_rate';
     if (lower.includes('thermo')) return 'thermometer';
     if (lower.includes('scale')) return 'scale';
+    if (lower.includes('keyboard')) return 'keyboard';
+    if (lower.includes('mouse')) return 'mouse';
     return 'generic';
   };
 
+  const clearLogs = () => setLogs([]);
+  const clearDevices = () => setDevices([]);
+
   return (
     <div className="bluetooth-bridge">
-      <header>
-        <h1>🔷 Bluetooth Bridge</h1>
-        <p>Connect AI agents to Bluetooth devices via Web API</p>
+      <header className="header">
+        <div className="header-content">
+          <h1>🔷 Bluetooth Bridge</h1>
+          <p className="subtitle">Connect AI agents to Bluetooth devices</p>
+        </div>
+        <div className="server-status">
+          <span className={`status-indicator ${serverStatus}`}></span>
+          Server: {serverStatus}
+        </div>
       </header>
 
-      <div className="status-bar">
-        <div className={`status ${connected ? 'connected' : 'disconnected'}`}>
-          {connected ? '🟢 Connected' : '🔴 Disconnected'}
-        </div>
-        {sessionId && <div className="session-id">Session: {sessionId}</div>}
-      </div>
-
-      <div className="main-content">
-        <div className="control-panel">
+      <main className="main">
+        {/* Control Panel */}
+        <section className="panel control-panel">
+          <h2>Session Control</h2>
+          
           {!sessionId ? (
-            <button className="btn-primary" onClick={createSession}>
-              Create Session
-            </button>
+            <div className="session-create">
+              <p className="description">
+                Create a session to start bridging Bluetooth devices.
+                AI agents will connect via REST API.
+              </p>
+              <button 
+                className="btn btn-primary" 
+                onClick={createSession}
+                disabled={connecting || serverStatus !== 'online'}
+              >
+                {connecting ? 'Creating...' : 'Create Session'}
+              </button>
+              {serverStatus !== 'online' && (
+                <p className="error-text">Server is offline. Start the backend first.</p>
+              )}
+            </div>
           ) : (
-            <div className="session-info">
-              <p>✅ Session active and ready</p>
-              <p>API Endpoint: <code>{API_URL}/api/sessions/{sessionId}</code></p>
+            <div className="session-active">
+              <div className="session-info">
+                <div className="info-row">
+                  <span className="label">Session ID:</span>
+                  <code className="value">{sessionId.slice(0, 16)}...</code>
+                </div>
+                <div className="info-row">
+                  <span className="label">Status:</span>
+                  <span className={`status-badge ${connected ? 'active' : 'inactive'}`}>
+                    {connected ? '🟢 Active' : '🟡 Connecting...'}
+                  </span>
+                </div>
+                <div className="info-row">
+                  <span className="label">API Endpoint:</span>
+                  <code className="value">{API_URL}/api/sessions/{sessionId.slice(0, 8)}...</code>
+                </div>
+              </div>
+              
+              {apiKey && (
+                <div className="api-key">
+                  <span className="label">API Key:</span>
+                  <code className="value key">{apiKey.slice(0, 20)}...</code>
+                </div>
+              )}
             </div>
           )}
-        </div>
+          
+          {error && (
+            <div className="error-banner">
+              ⚠️ {error}
+            </div>
+          )}
+        </section>
 
-        <div className="devices-panel">
-          <h2>Discovered Devices</h2>
+        {/* Devices Panel */}
+        <section className="panel devices-panel">
+          <div className="panel-header">
+            <h2>Discovered Devices</h2>
+            {devices.length > 0 && (
+              <button className="btn btn-small" onClick={clearDevices}>Clear</button>
+            )}
+          </div>
+          
           {devices.length === 0 ? (
-            <p className="empty">No devices yet. Agents can trigger scans.</p>
+            <div className="empty-state">
+              <div className="empty-icon">📱</div>
+              <p>No devices discovered yet.</p>
+              <p className="hint">AI agents can trigger scans via the API.</p>
+            </div>
           ) : (
             <ul className="device-list">
               {devices.map(device => (
-                <li key={device.id} className={`device ${device.connected ? 'connected' : ''}`}>
-                  <span className="device-icon">{getDeviceIcon(device.type)}</span>
-                  <span className="device-name">{device.name}</span>
-                  <span className={`device-status ${device.connected ? 'connected' : 'disconnected'}`}>
-                    {device.connected ? 'Connected' : 'Disconnected'}
+                <li key={device.id} className={`device-card ${device.connected ? 'connected' : ''}`}>
+                  <div className="device-icon">{getDeviceIcon(device.type)}</div>
+                  <div className="device-info">
+                    <span className="device-name">{device.name}</span>
+                    <span className="device-id">{device.id.slice(0, 8)}...</span>
+                  </div>
+                  <span className={`device-status ${device.connected ? 'connected' : ''}`}>
+                    {device.connected ? 'Connected' : 'Discovered'}
                   </span>
                 </li>
               ))}
             </ul>
           )}
-          {scanning && <div className="scanning">🔍 Scanning...</div>}
-        </div>
+          
+          {scanning && (
+            <div className="scanning-indicator">
+              <span className="spinner"></span>
+              Scanning for devices...
+            </div>
+          )}
+        </section>
 
-        <div className="logs-panel">
-          <h2>Activity Log</h2>
-          <div className="logs">
-            {logs.map((log, idx) => (
-              <div key={idx} className={`log log-${log.type}`}>
-                <span className="log-time">{new Date(log.time).toLocaleTimeString()}</span>
-                <span className="log-message">{log.message}</span>
-              </div>
-            ))}
+        {/* Logs Panel */}
+        <section className="panel logs-panel">
+          <div className="panel-header">
+            <h2>Activity Log</h2>
+            {logs.length > 0 && (
+              <button className="btn btn-small" onClick={clearLogs}>Clear</button>
+            )}
           </div>
-        </div>
-      </div>
+          
+          <div className="logs-container">
+            {logs.length === 0 ? (
+              <div className="empty-state">
+                <p>No activity yet.</p>
+              </div>
+            ) : (
+              <div className="logs">
+                {logs.map((log, idx) => (
+                  <div key={idx} className={`log log-${log.type}`}>
+                    <span className="log-time">{log.timestamp}</span>
+                    <span className="log-message">{log.message}</span>
+                  </div>
+                ))}
+                <div ref={logsEndRef} />
+              </div>
+            )}
+          </div>
+        </section>
 
-      <div className="info-panel">
-        <h3>How it works:</h3>
-        <ol>
-          <li>This browser acts as a <strong>Bluetooth bridge</strong></li>
-          <li>AI agents connect via REST API to control Bluetooth devices</li>
-          <li>WebSocket connection forwards commands to this browser</li>
-          <li>Browser uses Web Bluetooth API to interact with devices</li>
-        </ol>
-        <h3>Example agent usage:</h3>
-        <pre><code>{`# Scan for devices
-curl -X POST http://localhost:3000/api/sessions/${sessionId || '<session>'}/scan
+        {/* Instructions */}
+        <section className="panel info-panel">
+          <h2>How It Works</h2>
+          <ol className="steps">
+            <li><strong>Create Session</strong> - This browser becomes a Bluetooth bridge</li>
+            <li><strong>AI Agent Connects</strong> - Agents use REST API to control devices</li>
+            <li><strong>Commands Forwarded</strong> - WebSocket relays commands to browser</li>
+            <li><strong>Bluetooth Access</strong> - Browser uses Web Bluetooth API</li>
+          </ol>
+          
+          <h3>Quick Test</h3>
+          <pre className="code-block"><code>{`# Create session
+curl -X POST ${API_URL}/api/sessions
 
-# Connect to device
-curl -X POST http://localhost:3000/api/sessions/${sessionId || '<session>'}/connect \
-  -d '{"deviceId": "<device-id>"}'
+# Scan for devices
+curl -X POST ${API_URL}/api/sessions/<id>/scan \
+  -H "Authorization: Bearer <api-key>"`}</code></pre>
+        </section>
+      </main>
 
-# Read battery level
-curl -X POST http://localhost:3000/api/sessions/${sessionId || '<session>'}/read \
-  -d '{"deviceId": "<id>", "serviceUuid": "battery_service", "characteristicUuid": "battery_level"}'`}</code></pre>
-      </div>
+      <footer className="footer">
+        <p>Bluetooth Bridge API • <a href="https://github.com/amrdab/bluetooth-bridge">GitHub</a></p>
+      </footer>
     </div>
   );
 };
@@ -359,6 +394,8 @@ const getDeviceIcon = (type) => {
     heart_rate: '❤️',
     thermometer: '🌡️',
     scale: '⚖️',
+    keyboard: '⌨️',
+    mouse: '🖱️',
     generic: '📱'
   };
   return icons[type] || icons.generic;
